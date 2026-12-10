@@ -54,6 +54,16 @@ def speed_direction(bbox1, bbox2):
     return speed / norm
 
 
+# Seam handling of the tracker (OmniSORT2), as in trackers/omni_sort/omni_sort.py:
+#   'seam'   - 360-degree footage: centre wrap of the published tracker, plus seam-aware box costs (against the nearest
+#              copy of the prediction on the cylinder) and a Kalman update with the measurement moved into the copy of
+#              the prior.
+#   'centre' - the published OmniOCSORT: only the box centre is seam-aware (reproduces the paper).
+#   'planar' - footage without a seam: no wrap, no horizontal-velocity correction, plain Euclidean 'omni_euc' cost.
+OMNI_MODES = ('seam', 'centre', 'planar')
+SEAM_COSTS = (iou_batch, giou_batch, ciou_batch, diou_batch)
+
+
 def signed_principal_wrap(value, period=1.0):
     """Map a periodic value to the signed principal interval."""
     return ((value + period / 2.0) % period) - period / 2.0
@@ -79,7 +89,8 @@ class KalmanBoxTracker(object):
     """
     count = 0
 
-    def __init__(self, bbox, thres_de_velo=10.0, delta_t=3, speed_correction_method='signed_principal_wrap'):
+    def __init__(self, bbox, thres_de_velo=10.0, delta_t=3, speed_correction_method='signed_principal_wrap',
+                 omni_mode='centre'):
         """
         Initialises a tracker using initial bounding box.
 
@@ -119,6 +130,8 @@ class KalmanBoxTracker(object):
         self.hits = 0
         self.hit_streak = 0
         self.thres_de_velo = thres_de_velo
+        assert omni_mode in OMNI_MODES, f"omni_mode {omni_mode} not recognized, use one of {OMNI_MODES}."
+        self.omni_mode = omni_mode
         self.speed_correction_method = speed_correction_method
         assert self.speed_correction_method in ['prev_speed', 'signed_principal_wrap', 're_update'], \
             f"Speed correction method {self.speed_correction_method} not recognized."
@@ -166,6 +179,13 @@ class KalmanBoxTracker(object):
             self.hits += 1
             self.hit_streak += 1
 
+            if self.omni_mode == 'seam':
+                # move the measurement into the copy of the prior on the cylinder; the stored observations and the
+                # caller's array keep the coordinates of the detection
+                bbox = np.array(bbox, dtype=float)
+                shift = np.round(float(self.kf.x[0]) - (bbox[0] + bbox[2]) / 2.0)
+                bbox[0] += shift
+                bbox[2] += shift
             _prev_x_speed_, _prev_y_speed_ = self.kf.x[4].copy(), self.kf.x[5].copy()
             self.kf.update(convert_bbox_to_z(bbox))
             _upda_x_speed_, _upda_y_speed_ = self.kf.x[4], self.kf.x[5]
@@ -173,7 +193,9 @@ class KalmanBoxTracker(object):
                 _prev_x_speed_, _upda_x_speed_, self.thres_de_velo
             )
             
-            if self.speed_correction_method == 'prev_speed':
+            if self.omni_mode == 'planar':
+                pass  # no seam: the horizontal velocity needs no correction
+            elif self.speed_correction_method == 'prev_speed':
                 self.kf.x[4] = _prev_x_speed_ if _if_correct_x_speed_ else _upda_x_speed_
             elif self.speed_correction_method == 'signed_principal_wrap':
                 self.kf.x[4] = correct_horizontal_velocity(
@@ -202,7 +224,8 @@ class KalmanBoxTracker(object):
 
         self.kf.predict()
 
-        self.kf.x[0] = self.kf.x[0] % 1.0
+        if self.omni_mode != 'planar':
+            self.kf.x[0] = self.kf.x[0] % 1.0
 
         self.age += 1
         if(self.time_since_update > 0):
@@ -235,10 +258,16 @@ ASSO_FUNCS = {  "iou": iou_batch,
 
 class OmniOCSORT(object):
     def __init__(self, det_thresh, thres_de_velo=10.0, max_age=30, min_hits=3, speed_correction_method='signed_principal_wrap',
-        iou_threshold=0.3, delta_t=3, asso_func="iou", list_weights=[], inertia=0.2, use_byte=False):
+        iou_threshold=0.3, delta_t=3, asso_func="iou", list_weights=[], inertia=0.2, use_byte=False,
+        omni_mode='seam'):
         """
         Sets key parameters for SORT
+
+        omni_mode: 'seam' (default; 360-degree footage, seam-aware box costs and update), 'centre' (the published
+        OmniOCSORT, centre-only seam handling) or 'planar' (footage without a seam). See OMNI_MODES.
         """
+        assert omni_mode in OMNI_MODES, f"omni_mode {omni_mode} not recognized, use one of {OMNI_MODES}."
+        self.omni_mode = omni_mode
         self.max_age = max_age
         self.min_hits = min_hits
         self.iou_threshold = iou_threshold
@@ -262,7 +291,12 @@ class OmniOCSORT(object):
         for i in range(len(self.asso_func)):
             asso_func = self.asso_func[i]
             weight = self.list_weights[i]
-            cost_met = asso_func(dets, trks)
+            if asso_func is omnieuc_batch:
+                cost_met = asso_func(dets, trks, omni=self.omni_mode != 'planar')
+            elif asso_func in SEAM_COSTS:
+                cost_met = asso_func(dets, trks, seam=self.omni_mode == 'seam')
+            else:
+                cost_met = asso_func(dets, trks)
             if tot_score is None:
                 tot_score = weight * cost_met
             else:
@@ -370,7 +404,7 @@ class OmniOCSORT(object):
         # create and initialise new trackers for unmatched detections
         for i in unmatched_dets:
             trk = KalmanBoxTracker(dets[i, :], speed_correction_method=self.speed_correction_method, \
-                delta_t=self.delta_t, thres_de_velo=self.thres_de_velo)
+                delta_t=self.delta_t, thres_de_velo=self.thres_de_velo, omni_mode=self.omni_mode)
             self.trackers.append(trk)
         i = len(self.trackers)
         for trk in reversed(self.trackers):

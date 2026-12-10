@@ -2,11 +2,23 @@ import os
 import numpy as np
 
 
-def iou_batch(bboxes1, bboxes2):
+def nearest_copy(bboxes1, bboxes2):
+    """(N, M, 4): for each pair, the copy of box 2 on the 360-degree cylinder (x moved by a whole number of image
+    widths; coordinates are normalised, so one width is 1.0) whose centre is nearest to the centre of box 1.
+    Used by the seam-aware box costs of OmniSORT2 (omni_mode='seam')."""
+    bboxes1 = np.asarray(bboxes1, dtype=float)
+    b2 = np.repeat(np.asarray(bboxes2, dtype=float)[None, :, :4], len(bboxes1), axis=0)
+    shift = np.round((bboxes1[:, None, 0] + bboxes1[:, None, 2]) / 2.0 - (b2[..., 0] + b2[..., 2]) / 2.0)
+    b2[..., 0] += shift
+    b2[..., 2] += shift
+    return b2
+
+
+def iou_batch(bboxes1, bboxes2, seam=False):
     """
     From SORT: Computes IOU between two bboxes in the form [x1,y1,x2,y2]
     """
-    bboxes2 = np.expand_dims(bboxes2, 0)
+    bboxes2 = nearest_copy(bboxes1, bboxes2) if seam else np.expand_dims(bboxes2, 0)
     bboxes1 = np.expand_dims(bboxes1, 1)
     
     xx1 = np.maximum(bboxes1[..., 0], bboxes2[..., 0])
@@ -21,7 +33,7 @@ def iou_batch(bboxes1, bboxes2):
     return 1.0 - o
 
 
-def giou_batch(bboxes1, bboxes2):
+def giou_batch(bboxes1, bboxes2, seam=False):
     """
     :param bbox_p: predict of bbox(N,4)(x1,y1,x2,y2)
     :param bbox_g: groundtruth of bbox(N,4)(x1,y1,x2,y2)
@@ -29,7 +41,7 @@ def giou_batch(bboxes1, bboxes2):
     """
     # for details should go to https://arxiv.org/pdf/1902.09630.pdf
     # ensure predict's bbox form
-    bboxes2 = np.expand_dims(bboxes2, 0)
+    bboxes2 = nearest_copy(bboxes1, bboxes2) if seam else np.expand_dims(bboxes2, 0)
     bboxes1 = np.expand_dims(bboxes1, 1)
 
     xx1 = np.maximum(bboxes1[..., 0], bboxes2[..., 0])
@@ -55,7 +67,7 @@ def giou_batch(bboxes1, bboxes2):
     return 1.0 - ((giou + 1.0) / 2.0)
 
 
-def diou_batch(bboxes1, bboxes2):
+def diou_batch(bboxes1, bboxes2, seam=False):
     """
     :param bbox_p: predict of bbox(N,4)(x1,y1,x2,y2)
     :param bbox_g: groundtruth of bbox(N,4)(x1,y1,x2,y2)
@@ -63,7 +75,7 @@ def diou_batch(bboxes1, bboxes2):
     """
     # for details should go to https://arxiv.org/pdf/1902.09630.pdf
     # ensure predict's bbox form
-    bboxes2 = np.expand_dims(bboxes2, 0)
+    bboxes2 = nearest_copy(bboxes1, bboxes2) if seam else np.expand_dims(bboxes2, 0)
     bboxes1 = np.expand_dims(bboxes1, 1)
 
     # calculate the intersection box
@@ -96,7 +108,7 @@ def diou_batch(bboxes1, bboxes2):
     return (diou + 1) / 2.0 # resize from (-1,1) to (0,1)
 
 
-def ciou_batch(bboxes1, bboxes2):
+def ciou_batch(bboxes1, bboxes2, seam=False):
     """
     :param bbox_p: predict of bbox(N,4)(x1,y1,x2,y2)
     :param bbox_g: groundtruth of bbox(N,4)(x1,y1,x2,y2)
@@ -104,7 +116,7 @@ def ciou_batch(bboxes1, bboxes2):
     """
     # for details should go to https://arxiv.org/pdf/1902.09630.pdf
     # ensure predict's bbox form
-    bboxes2 = np.expand_dims(bboxes2, 0)
+    bboxes2 = nearest_copy(bboxes1, bboxes2) if seam else np.expand_dims(bboxes2, 0)
     bboxes1 = np.expand_dims(bboxes1, 1)
 
     # calculate the intersection box
@@ -174,7 +186,7 @@ def ct_dist(bboxes1, bboxes2):
     return ct_dist.max() - ct_dist # resize to (0,1)
     
 
-def omnieuc_batch(bb_observe, bb_predict):
+def omnieuc_batch(bb_observe, bb_predict, omni=True):
     bb_predict = np.array(bb_predict) 
     bb_observe = np.array(bb_observe)
 
@@ -192,6 +204,8 @@ def omnieuc_batch(bb_observe, bb_predict):
     dx_omni = np.minimum(dx, 1.0 - dx)
 
     euclidean = np.sqrt(dx ** 2 + dy ** 2) / np.sqrt(2)
+    if not omni:
+        return euclidean
     omni_euclidean = np.sqrt(dx_omni ** 2 + dy ** 2) / np.sqrt(2)
 
     omni_euc = np.minimum(euclidean, omni_euclidean)

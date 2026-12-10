@@ -6,6 +6,35 @@ from filterpy.kalman import KalmanFilter
 np.random.seed(0)
 eps = 1e-6
 
+# Seam handling of the tracker (OmniSORT2):
+#   'seam'   - 360-degree footage. Centre wrap of the published tracker, plus seam-aware box costs (IoU / GIoU against
+#              the nearest copy of the prediction on the cylinder) and a Kalman update with the measurement moved into
+#              the copy of the prior. Boxes that straddle the seam keep their identity.
+#   'centre' - the published OmniSORT: only the box centre is seam-aware (reproduces the paper).
+#   'planar' - footage without a seam (ordinary cameras): no wrap, no horizontal-velocity correction, plain Euclidean
+#              distance for the 'omni_euc' / 'euc' cost.
+OMNI_MODES = ('seam', 'centre', 'planar')
+
+
+def resolve_omni_mode(omni_mode, if_omni=True):
+    """None keeps the old switch: if_omni=True -> 'seam' (the default of OmniSORT2), if_omni=False -> 'centre'
+    without the wrap in the prediction (the old behaviour of if_omni=False)."""
+    if omni_mode is None:
+        return 'seam' if if_omni else 'centre'
+    assert omni_mode in OMNI_MODES, f"omni_mode {omni_mode} not recognized, use one of {OMNI_MODES}."
+    return omni_mode
+
+
+def nearest_copy(bboxes1, bboxes2):
+    """(N, M, 4): for each pair, the copy of box 2 on the 360-degree cylinder (x moved by a whole number of image
+    widths; coordinates are normalised, so one width is 1.0) whose centre is nearest to the centre of box 1."""
+    bboxes1 = np.asarray(bboxes1, dtype=float)
+    b2 = np.repeat(np.asarray(bboxes2, dtype=float)[None, :, :4], len(bboxes1), axis=0)
+    shift = np.round((bboxes1[:, None, 0] + bboxes1[:, None, 2]) / 2.0 - (b2[..., 0] + b2[..., 2]) / 2.0)
+    b2[..., 0] += shift
+    b2[..., 2] += shift
+    return b2
+
 
 def signed_principal_wrap(value, period=1.0):
     """Map a periodic value to the signed principal interval."""
@@ -36,8 +65,8 @@ def linear_assignment(cost_matrix):
         x, y = linear_sum_assignment(cost_matrix)
         return np.array(list(zip(x, y)))
 
-def giou_batch(bboxes1, bboxes2):
-    bboxes2 = np.expand_dims(bboxes2, 0)
+def giou_batch(bboxes1, bboxes2, seam=False):
+    bboxes2 = nearest_copy(bboxes1, bboxes2) if seam else np.expand_dims(bboxes2, 0)
     bboxes1 = np.expand_dims(bboxes1, 1)
 
     xx1 = np.maximum(bboxes1[..., 0], bboxes2[..., 0])
@@ -62,7 +91,7 @@ def giou_batch(bboxes1, bboxes2):
     giou = iou - (area_enclose - union) / area_enclose
     return 1.0 - ((giou + 1.0) / 2.0)
 
-def omnieuc_batch(bb_observe, bb_predict):
+def omnieuc_batch(bb_observe, bb_predict, omni=True):
     bb_predict = np.array(bb_predict) 
     bb_observe = np.array(bb_observe)
 
@@ -80,16 +109,18 @@ def omnieuc_batch(bb_observe, bb_predict):
     dx_omni = np.minimum(dx, 1.0 - dx)
 
     euclidean = np.sqrt(dx ** 2 + dy ** 2) / np.sqrt(2)
+    if not omni:
+        return euclidean
     omni_euclidean = np.sqrt(dx_omni ** 2 + dy ** 2) / np.sqrt(2)
 
     omni_euc = np.minimum(euclidean, omni_euclidean)
     return omni_euc
 
-def iou_batch(bb_test, bb_gt):
+def iou_batch(bb_test, bb_gt, seam=False):
     """
     From SORT: Computes IOU between two bboxes in the form [x1,y1,x2,y2]
     """
-    bb_gt = np.expand_dims(bb_gt, 0)
+    bb_gt = nearest_copy(bb_test, bb_gt) if seam else np.expand_dims(bb_gt, 0)
     bb_test = np.expand_dims(bb_test, 1)
 
     xx1 = np.maximum(bb_test[..., 0], bb_gt[..., 0])
@@ -141,7 +172,7 @@ class KalmanBoxTracker(object):
     def __init__(
         self, 
         bbox, thres_de_velo=2.5, speed_correction_method='signed_principal_wrap',
-        if_use_kalman_loc=False, oid=None, if_omni=False
+        if_use_kalman_loc=False, oid=None, if_omni=False, omni_mode='centre'
     ):
         """
         Initialises a tracker using initial bounding box.
@@ -189,7 +220,9 @@ class KalmanBoxTracker(object):
         self.age = 0
 
         self.if_use_kalman_loc = if_use_kalman_loc
-        self.if_omni = if_omni
+        assert omni_mode in OMNI_MODES, f"omni_mode {omni_mode} not recognized, use one of {OMNI_MODES}."
+        self.omni_mode = omni_mode
+        self.if_omni = if_omni and omni_mode != 'planar'
 
     def update(self, bbox):
         """
@@ -199,6 +232,13 @@ class KalmanBoxTracker(object):
         self.history = []
         self.hits += 1
         self.hit_streak += 1
+        observed_bbox = np.array(bbox[:4], dtype=float).reshape((1, 4))
+        if self.omni_mode == 'seam':
+            # move the measurement into the copy of the prior on the cylinder (the caller's array stays as it is)
+            bbox = np.array(bbox, dtype=float)
+            shift = np.round(float(self.kf.x[0]) - (bbox[0] + bbox[2]) / 2.0)
+            bbox[0] += shift
+            bbox[2] += shift
         _prev_x_speed_, _prev_y_speed_ = self.kf.x[4].copy(), self.kf.x[5].copy()
         self.kf.update(convert_bbox_to_z(bbox))
         _upda_x_speed_, _upda_y_speed_ = self.kf.x[4], self.kf.x[5]
@@ -206,7 +246,9 @@ class KalmanBoxTracker(object):
             _prev_x_speed_, _upda_x_speed_, self.thres_de_velo
         )
 
-        if self.speed_correction_method == 'prev_speed':
+        if self.omni_mode == 'planar':
+            pass  # no seam: the horizontal velocity needs no correction
+        elif self.speed_correction_method == 'prev_speed':
             self.kf.x[4] = _prev_x_speed_ if _if_correct_x_speed_ else _upda_x_speed_
         elif self.speed_correction_method == 'signed_principal_wrap':
             self.kf.x[4] = correct_horizontal_velocity(
@@ -224,6 +266,8 @@ class KalmanBoxTracker(object):
         self.kf.x[:4] = convert_bbox_to_z(bbox)
         if self.if_use_kalman_loc:
             self.history.append(convert_x_to_bbox(self.kf.x))
+        elif self.omni_mode == 'seam':
+            self.history.append(observed_bbox)  # the output keeps the coordinates of the detection
         else:
             self.history.append(np.array(bbox[:4]).reshape((1, 4)))
 
@@ -254,7 +298,7 @@ class KalmanBoxTracker(object):
 
 def associate_detections_to_trackers(
         detections, trackers, list_cost_types, list_weights=[], 
-        threshold=0.3, if_omni=False, frame_num=None):
+        threshold=0.3, if_omni=False, frame_num=None, omni_mode='centre'):
     """
         Assigns detections to tracked object (both represented as bounding boxes)
         Returns 3 lists of matches, unmatched_detections and unmatched_trackers
@@ -263,25 +307,27 @@ def associate_detections_to_trackers(
         return np.empty((0, 2), dtype=int), np.arange(len(detections)), np.empty((0, 5), dtype=int)
 
     cost_matrix = np.zeros((len(detections), len(trackers)), dtype=np.float32)
+    seam = omni_mode == 'seam'      # box costs against the nearest copy of the prediction
+    omni = omni_mode != 'planar'    # seam-aware centre distance
 
     if len(list_weights) == 0 or len(list_weights) != len(list_cost_types):
         if 'iou' in list_cost_types:
-            cost_matrix += iou_batch(detections, trackers)
+            cost_matrix += iou_batch(detections, trackers, seam=seam)
         if 'omni_euc' in list_cost_types:
-            cost_matrix += omnieuc_batch(detections, trackers,)
+            cost_matrix += omnieuc_batch(detections, trackers, omni=omni)
         if 'giou' in list_cost_types:
-            cost_matrix += giou_batch(detections, trackers)
+            cost_matrix += giou_batch(detections, trackers, seam=seam)
         cost_matrix = cost_matrix / len(list_cost_types)
     elif len(list_weights) == len(list_cost_types):
         weight_sum = sum(list_weights)
         for idx, cost_type in enumerate(list_cost_types):
             weight = list_weights[idx] / weight_sum
             if cost_type == 'iou':
-                cost_matrix += weight * iou_batch(detections, trackers)
+                cost_matrix += weight * iou_batch(detections, trackers, seam=seam)
             if cost_type in ('euc', 'omni_euc'):
-                cost_matrix += weight * omnieuc_batch(detections, trackers,)
+                cost_matrix += weight * omnieuc_batch(detections, trackers, omni=omni)
             if cost_type == 'giou':
-                cost_matrix += weight * giou_batch(detections, trackers)
+                cost_matrix += weight * giou_batch(detections, trackers, seam=seam)
 
     if min(cost_matrix.shape) > 0:
         a = (cost_matrix < threshold).astype(np.int32)
@@ -322,17 +368,22 @@ class OmniSort(object):
             speed_correction_method='signed_principal_wrap',
             list_cost_types=[], list_weights=[],
             if_omni=True, 
-            if_use_kalman_loc=False
+            if_use_kalman_loc=False,
+            omni_mode=None
         ):
         """
         Sets key parameters for SORT
+
+        omni_mode: 'seam' (default; 360-degree footage, seam-aware box costs and update), 'centre' (the published
+        OmniSORT, centre-only seam handling) or 'planar' (footage without a seam). See OMNI_MODES.
         """
         self.max_age = max_age
         self.min_hits = min_hits
         self.threshold = threshold
         self.trackers = []
         self.frame_count = 0
-        self.if_omni = if_omni
+        self.omni_mode = resolve_omni_mode(omni_mode, if_omni)
+        self.if_omni = if_omni and self.omni_mode != 'planar'
         self.if_use_kalman_loc = if_use_kalman_loc
         self.list_cost_types = list_cost_types
         self.list_weights = list_weights
@@ -369,7 +420,7 @@ class OmniSort(object):
             associate_detections_to_trackers(
                 dets, trks, self.list_cost_types, self.list_weights,
                 threshold=self.threshold, 
-                if_omni=self.if_omni, frame_num=self.frame_count
+                if_omni=self.if_omni, frame_num=self.frame_count, omni_mode=self.omni_mode
             )
 
         # update matched trackers with assigned detections
@@ -381,7 +432,8 @@ class OmniSort(object):
             trk = KalmanBoxTracker(
                 dets[i, :], thres_de_velo=self.thres_de_velo, 
                 speed_correction_method=self.speed_correction_method,
-                if_use_kalman_loc=self.if_use_kalman_loc, oid=oid, if_omni=self.if_omni)
+                if_use_kalman_loc=self.if_use_kalman_loc, oid=oid, if_omni=self.if_omni,
+                omni_mode=self.omni_mode)
             self.trackers.append(trk)
 
         i = len(self.trackers)

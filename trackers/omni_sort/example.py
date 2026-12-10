@@ -16,12 +16,13 @@ def omni_sort_process(
     ip_input_label, ip_output_label,
     st_frame_num, ed_frame_num, frame_size, 
     max_age, min_hits, threshold,
-    list_cost_types, list_weights, speed_correction_method, thres_de_velo
+    list_cost_types, list_weights, speed_correction_method, thres_de_velo, omni_mode='seam'
 ):
     tracker = OmniSort(
         max_age=max_age, min_hits=min_hits, threshold=threshold,
         list_cost_types=list_cost_types, list_weights=list_weights,
-        thres_de_velo=thres_de_velo, speed_correction_method=speed_correction_method
+        thres_de_velo=thres_de_velo, speed_correction_method=speed_correction_method,
+        omni_mode=omni_mode
     )
     f_output_label = open(ip_output_label, 'w')
 
@@ -112,7 +113,8 @@ def main(args):
             ip_input_label, ip_output_label,
             st_frame_num, ed_frame_num, frame_size,
             args.max_age, args.min_hits, args.threshold,
-            list_cost_types, list_weights, args.speed_correction_method, args.thres_de_velo
+            list_cost_types, list_weights, args.speed_correction_method, args.thres_de_velo,
+            omni_mode=args.omni_mode
         )
         runner_runtime_s = time.perf_counter() - runner_time_start
         tracker_runtime_ms = tracker_runtime_s * 1000.0 / num_frame
@@ -140,6 +142,9 @@ if __name__ == '__main__':
     parser.add_argument('--list_weights', type=str, default=None)
     parser.add_argument('--speed_correction_method', type=str, default='signed_principal_wrap')
     parser.add_argument('--thres_de_velo', type=float, default=10.0)
+    parser.add_argument('--omni_mode', type=str, default='seam', choices=['seam', 'centre', 'planar'],
+                        help="seam: 360-degree footage, seam-aware box costs and update (OmniSORT2); "
+                             "centre: the published tracker; planar: footage without a seam")
 
     args = parser.parse_args()
 

@@ -55,6 +55,19 @@ Standard Euclidean distance does not reflect true proximity when objects are clo
 $E_{fuse}$ combines **OmniEuc** with **GIoU** to build a stronger association cost. This helps the tracker use both seam-aware position cues and box-overlap cues when matching detections across frames.
 
 ---
+### 4. Seam mode (branch `OmniSORT2`)
+
+`OmniSort` and `OmniOCSORT` take an option `omni_mode` (the example scripts: `--omni_mode`):
+
+| `omni_mode` | Use | Behaviour |
+|---|---|---|
+| `seam` (default) | 360° footage | Centre wrap of the published tracker, plus seam-aware box costs (IoU / GIoU against the nearest copy of the prediction on the cylinder) and a Kalman update with the measurement moved into the copy of the prior. A box that straddles the seam keeps its identity. |
+| `centre` | 360° footage | The published tracker: only the box centre is seam-aware. Use it to reproduce the paper. |
+| `planar` | Footage without a seam | No wrap, no horizontal-velocity correction, plain Euclidean centre distance. |
+
+With ground-truth boxes on JRDB (λ = 0.3 for OmniSORT; the example settings for OmniOCSORT), `seam` against `centre`:
+OmniSORT HOTA 71.72 against 67.69, OmniOCSORT 69.03 against 64.85. `centre` gives the same output files as the `main` branch.
+
 ## Results
 
 Demonstration video of tracking performance. <br />
